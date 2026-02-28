@@ -1,0 +1,21 @@
+# Terraform
+*.tfstate
+*.tfstate.*
+.terraform/
+
+# Local environment files
+.env
+*.env
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Docker build cache
+**/Dockerfile.*
+
+# macOS
+.DS_Store
+
+# Other OS/build artifacts
+*.log

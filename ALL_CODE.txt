@@ -1,0 +1,471 @@
+deploy.sh
+#!/bin/bash
+set -e
+
+# ==============================
+# CONFIG
+# ==============================
+
+ACTION=$1
+PROJECT_ID=$2
+
+REGION="us-central1"
+ZONE="us-central1-a"
+CLUSTER_NAME="football-cluster"
+REPO_NAME="football-repo"
+
+if [ -z "$ACTION" ] || [ -z "$PROJECT_ID" ]; then
+  echo "Usage: ./deploy.sh [deploy|destroy] PROJECT_ID"
+  exit 1
+fi
+
+# ==============================
+# CHECK DEPENDENCIES
+# ==============================
+
+for cmd in gcloud terraform docker kubectl; do
+  if ! command -v $cmd &> /dev/null; then
+    echo "Error: $cmd is not installed."
+    exit 1
+  fi
+done
+
+# ==============================
+# AUTH + PROJECT SETUP
+# ==============================
+
+gcloud config set project $PROJECT_ID
+
+# ==============================
+# DESTROY MODE
+# ==============================
+
+if [ "$ACTION" == "destroy" ]; then
+  echo "Deleting Kubernetes resources..."
+  gcloud container clusters get-credentials $CLUSTER_NAME --zone $ZONE || true
+  kubectl delete -f k8s/deployment.yaml --ignore-not-found || true
+
+  echo "Destroying Terraform infrastructure..."
+  cd infra
+  terraform destroy -auto-approve
+  cd ..
+
+  echo "Destroyed successfully!"
+  exit 0
+fi
+
+# ==============================
+# DEPLOY MODE
+# ==============================
+
+# Ensure GKE has permission to pull images from Artifact Registry
+echo "Ensuring GKE node permissions..."
+PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+    --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+    --role="roles/artifactregistry.reader" --quiet || true
+
+echo "Authenticating Docker..."
+gcloud auth configure-docker ${REGION}-docker.pkg.dev -q
+
+# ==============================
+# Terraform apply
+# ==============================
+
+echo "Applying Terraform..."
+cd infra
+terraform init -input=false
+terraform apply -auto-approve
+REDIS_IP=$(terraform output -raw redis_ip)
+cd ..
+
+# ==============================
+# Docker build & push
+# ==============================
+
+WEB_TAG="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/web:v1"
+FETCHER_TAG="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/fetcher:v1"
+
+# We use --no-cache to ensure the AMD64 manifest is clean when building from M-series Macs
+echo "Building & pushing Web image (AMD64)..."
+docker buildx build --platform linux/amd64 -t "$WEB_TAG" ./services/web --push --no-cache
+
+echo "Building & pushing Fetcher image (AMD64)..."
+docker buildx build --platform linux/amd64 -t "$FETCHER_TAG" ./services/fetcher --push --no-cache
+
+# ==============================
+# Connect to GKE
+# ==============================
+
+gcloud container clusters get-credentials $CLUSTER_NAME --zone $ZONE
+
+# ==============================
+# Kubernetes secret
+# ==============================
+
+if ! kubectl get secret football-secrets &>/dev/null; then
+  if [ -z "$FOOTBALL_API_KEY" ]; then
+    echo "Error: Set FOOTBALL_API_KEY before running."
+    echo "export FOOTBALL_API_KEY='your_api_key_here'"
+    exit 1
+  fi
+  kubectl create secret generic football-secrets --from-literal=api-key="$FOOTBALL_API_KEY"
+fi
+
+# ==============================
+# Deploy Kubernetes
+# ==============================
+
+TEMP_FILE="k8s/deployment-temp.yaml"
+# Ensure we use the correct Redis IP and update the deployment
+sed "s|[REDIS_IP]|$REDIS_IP|g" k8s/deployment.yaml > $TEMP_FILE
+kubectl apply -f $TEMP_FILE
+
+# Force a rollout to ensure the fresh AMD64 images are pulled immediately
+kubectl rollout restart deployment football-web
+kubectl rollout restart deployment football-fetcher
+
+# ==============================
+# Output LoadBalancer IP
+# ==============================
+
+echo "Waiting for LoadBalancer IP..."
+for i in {1..12}; do
+  EXTERNAL_IP=$(kubectl get svc football-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null)
+  if [ -n "$EXTERNAL_IP" ]; then
+    break
+  fi
+  echo -n "."
+  sleep 10
+done
+
+echo ""
+if [ -z "$EXTERNAL_IP" ]; then
+  echo "LoadBalancer still provisioning. Check later with: kubectl get svc football-service"
+else
+  echo "Live App URL: http://$EXTERNAL_IP"
+fi
+
+services/web/app.py
+from flask import Flask, jsonify
+import redis, os, json
+
+app = Flask(__name__)
+
+def get_redis_client():
+    return redis.Redis(
+        host=os.getenv("REDIS_HOST", "localhost"),
+        port=int(os.getenv("REDIS_PORT", 6379)),
+        db=0,
+        socket_connect_timeout=5,
+        socket_keepalive=True,
+        health_check_interval=30
+    )
+
+r = get_redis_client()
+
+@app.route('/')
+def get_scores():
+    try:
+        data = r.get("scores")
+        if data:
+            return jsonify(json.loads(data))
+        else:
+            return jsonify({"msg": "No live matches"}), 204
+    except json.JSONDecodeError:
+        return jsonify({"error": "Invalid data in cache"}), 500
+    except redis.ConnectionError:
+        return jsonify({"error": "Cache unavailable"}), 503
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", 5000))
+    app.run(host='0.0.0.0', port=port)
+
+
+
+
+
+
+
+
+
+services/fetcher/app.py
+import os, time, json, requests, redis
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+API_KEY = os.getenv("API_KEY", "")
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+
+if not API_KEY:
+    logger.warning("API_KEY environment variable not set. Set it before running.")
+
+def get_redis_client():
+    """Create Redis client with connection pooling"""
+    return redis.Redis(
+        host=REDIS_HOST,
+        port=REDIS_PORT,
+        db=0,
+        socket_connect_timeout=5,
+        socket_keepalive=True,
+        health_check_interval=30
+    )
+
+def fetch_data(r):
+    """Fetch live football data from API and store in Redis"""
+    url = "https://v3.football.api-sports.io/fixtures?live=all"
+    headers = {'x-apisports-key': API_KEY}
+    try:
+        res = requests.get(url, headers=headers, timeout=10)
+        res.raise_for_status()
+        data = res.json().get('response', [])
+        r.set("scores", json.dumps(data))
+        logger.info(f"Scores updated in Redis. Fetched {len(data)} matches.")
+        return True
+    except requests.exceptions.RequestException as e:
+        logger.error(f"API request error: {e}")
+        return False
+    except Exception as e:
+        logger.error(f"Error fetching data: {e}")
+        return False
+
+def main():
+    """Main loop with exponential backoff retry logic"""
+    r = None
+    retry_count = 0
+    max_retries = 5
+    base_wait = 5  # seconds
+    
+    while True:
+        try:
+            # Connect to Redis if not already connected
+            if r is None:
+                r = get_redis_client()
+                r.ping()  # Test connection
+                logger.info("Connected to Redis")
+                retry_count = 0
+            
+            # Fetch and store data
+            if fetch_data(r):
+                time.sleep(60)  # Wait 60 seconds before next fetch
+            else:
+                # Retry on API error with backoff
+                wait_time = base_wait * (2 ** retry_count)
+                logger.info(f"Retrying in {wait_time}s (attempt {retry_count + 1}/{max_retries})")
+                time.sleep(wait_time)
+                retry_count = min(retry_count + 1, max_retries)
+        
+        except redis.ConnectionError:
+            logger.error("Redis connection lost. Reconnecting...")
+            r = None
+            time.sleep(5)
+        except Exception as e:
+            logger.error(f"Unexpected error: {e}")
+            r = None
+            time.sleep(5)
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
+infra/main.tf
+variable "project_id" { default = "football-api-microservices" }
+variable "region"     { default = "us-central1" }
+variable "zone"       { default = "us-central1-a" }
+
+provider "google" {
+  project = var.project_id
+  region  = var.region
+}
+
+output "redis_ip" {
+  value = google_redis_instance.cache.host
+}
+
+resource "google_project_service" "apis" {
+  for_each = toset(["container.googleapis.com", "redis.googleapis.com", "artifactregistry.googleapis.com"])
+  service  = each.key
+}
+
+resource "google_artifact_registry_repository" "repo" {
+  location      = var.region
+  repository_id = "football-repo"
+  format        = "DOCKER"
+  depends_on    = [google_project_service.apis]
+}
+
+resource "google_container_cluster" "primary" {
+  name     = "football-cluster"
+  location = var.zone
+  deletion_protection = false
+  initial_node_count = 1
+  node_config {
+    machine_type = "e2-medium"
+  }
+}
+
+resource "google_redis_instance" "cache" {
+  name           = "football-cache"
+  tier           = "BASIC"
+  memory_size_gb = 1
+  region         = var.region
+  authorized_network = "default"
+}
+
+
+
+
+
+
+
+
+
+k8s/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: football-web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: football-web
+  template:
+    metadata:
+      labels:
+        app: football-web
+    spec:
+      containers:
+      - name: web
+        image: us-central1-docker.pkg.dev/football-api-microservices/football-repo/web:v1
+        ports:
+        - containerPort: 5000
+        env:
+        - name: REDIS_HOST
+          value: "[REDIS_IP]"
+        - name: PORT
+          value: "5000"
+        # Added resources to fix "Insufficient CPU" on small nodes
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 5000
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 5000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: football-fetcher
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: football-fetcher
+  template:
+    metadata:
+      labels:
+        app: football-fetcher
+    spec:
+      containers:
+      - name: fetcher
+        image: us-central1-docker.pkg.dev/football-api-microservices/football-repo/fetcher:v1
+        env:
+        - name: REDIS_HOST
+          value: "[REDIS_IP]"
+        - name: REDIS_PORT
+          value: "6379"
+        - name: API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: football-secrets
+              key: api-key
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "64Mi"
+            cpu: "50m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: football-service
+spec:
+  type: LoadBalancer
+  ports:
+  - port: 80
+    targetPort: 5000
+  selector:
+    app: football-web
+
+
+
+
+
+
+
+
+
+services/web/requirements.txt
+Flask
+redis
+requests
+
+
+
+
+
+services/fetcher/requirements.txt
+redis
+requests
+
+
+
+
+
+services/web/Dockerfile
+FROM python:3.9-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY . .
+CMD ["python", "app.py"]
+
+
+
+
+
+services/fetcher/Dockerfile
+FROM python:3.9-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY . .
+CMD ["python", "app.py"]

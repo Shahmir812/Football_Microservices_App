@@ -1,0 +1,91 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: football-web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: football-web
+  template:
+    metadata:
+      labels:
+        app: football-web
+    spec:
+      containers:
+      - name: web
+        image: us-central1-docker.pkg.dev/football-api-microservices/football-repo/web:v1
+        ports:
+        - containerPort: 5000
+        env:
+        - name: REDIS_HOST
+          value: "10.21.53.107"
+        - name: PORT
+          value: "5000"
+        # Added resources to fix "Insufficient CPU" on small nodes
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 5000
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 5000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: football-fetcher
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: football-fetcher
+  template:
+    metadata:
+      labels:
+        app: football-fetcher
+    spec:
+      containers:
+      - name: fetcher
+        image: us-central1-docker.pkg.dev/football-api-microservices/football-repo/fetcher:v1
+        env:
+        - name: REDIS_HOST
+          value: "10.21.53.107"
+        - name: REDIS_PORT
+          value: "6379"
+        - name: API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: football-secrets
+              key: api-key
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "64Mi"
+            cpu: "50m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: football-service
+spec:
+  type: LoadBalancer
+  ports:
+  - port: 80
+    targetPort: 5000
+  selector:
+    app: football-web
